@@ -36,17 +36,17 @@ Take a look at the benchmarks to see how well it performs compared to the altern
 
 ### Core
 ```scala
-libraryDependencies += "com.outr" %% "rapid-core" % "2.9.11"
+libraryDependencies += "com.outr" %% "rapid-core" % "2.9.12"
 ```
 
 ### Test (Test features for running Task effects in ScalaTest)
 ```scala
-libraryDependencies += "com.outr" %% "rapid-test" % "2.9.11"
+libraryDependencies += "com.outr" %% "rapid-test" % "2.9.12"
 ```
 
 ### Cats (Interoperability with Cats-Effect)
 ```scala
-libraryDependencies += "com.outr" %% "rapid-cats" % "2.9.11"
+libraryDependencies += "com.outr" %% "rapid-cats" % "2.9.12"
 ```
 
 ---
@@ -65,7 +65,7 @@ val hello: Task[Unit] = Task {
   println("Hello, Rapid!")
 }
 // hello: Task[Unit] = Suspend(
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000007f090000@20c996c0,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000051000000@106f3fc4,
 //   trace = SourcecodeTrace(
 //     file = File("README.md"),
 //     line = Line(15),
@@ -79,7 +79,7 @@ val delayed: Task[String] =
 // delayed: Task[String] = FlatMap(
 //   input = FlatMap(
 //     input = Unit,
-//     f = rapid.Task$$Lambda/0x000000007f091400@18c42de4,
+//     f = rapid.Task$$Lambda/0x0000000051000800@99ecdde,
 //     trace = SourcecodeTrace(
 //       file = File("README.md"),
 //       line = Line(20),
@@ -87,7 +87,7 @@ val delayed: Task[String] =
 //       kind = "flatMap"
 //     )
 //   ),
-//   f = rapid.Task$$Lambda/0x000000007f09c000@5a85330d,
+//   f = rapid.Task$$Lambda/0x0000000051008800@264dd3f9,
 //   trace = SourcecodeTrace(
 //     file = File("README.md"),
 //     line = Line(20),
@@ -115,7 +115,7 @@ val fiber = Task {
   Thread.sleep(1000)
   "Completed!"
 }.start()
-// fiber: Fiber[String] = rapid.fiber.VirtualThreadFiber@55254e61
+// fiber: Fiber[String] = rapid.fiber.VirtualThreadFiber@f8335af
 
 println("Running in background...")
 // Running in background...
@@ -135,7 +135,7 @@ You can transform it sequentially or in parallel.
 import rapid.{Stream, Task}
 
 val s = Stream.emits(1 to 5)
-// s: Stream[Int] = rapid.Stream@6c932791
+// s: Stream[Int] = rapid.Stream@2d8d3658
 
 val doubled = s.map(_ * 2).toList.sync()
 // doubled: List[Int] = List(2, 4, 6, 8, 10)
@@ -227,7 +227,7 @@ streamResult // 5050
 import rapid.{Stream, ParallelStream, Task}
 
 val base = Stream.emits(1 to 10)
-// base: Stream[Int] = rapid.Stream@52476e14
+// base: Stream[Int] = rapid.Stream@408b4ded
 val ps   = ParallelStream(
   stream = base,
   forge  = (i: Int) => Task.pure(if (i % 2 == 0) Some(i * 10) else None),
@@ -235,8 +235,8 @@ val ps   = ParallelStream(
   maxBuffer  = 100000
 )
 // ps: ParallelStream[Int, Int] = ParallelStream(
-//   stream = rapid.Stream@52476e14,
-//   forge = repl.MdocSession$MdocApp$$anon$25@37717a6,
+//   stream = rapid.Stream@408b4ded,
+//   forge = repl.MdocSession$MdocApp$$anon$25@1752220d,
 //   maxThreads = 8,
 //   maxBuffer = 100000
 // )
@@ -263,7 +263,7 @@ val t = Task {
   else throw new RuntimeException("boom")
 }
 // t: Task[String] = Suspend(
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000007f10c400@42038703,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000051037400@4de53ddf,
 //   trace = SourcecodeTrace(
 //     file = File("README.md"),
 //     line = Line(180),
