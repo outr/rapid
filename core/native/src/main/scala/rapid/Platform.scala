@@ -6,7 +6,9 @@ import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.concurrent.ExecutionContext
 
 object Platform extends RapidPlatform {
-  override def executionContext: ExecutionContext = scala.concurrent.ExecutionContext.Implicits.global
+  /** Where fibers run: a pool of rapid's own, its workers named `rapid-<n>` for the system too (NativeThreads), so
+    * they can be told apart from the program's other threads. */
+  override lazy val executionContext: ExecutionContext = NativeThreads.pool("rapid")
 
   override def supportsCancel: Boolean = false
 
@@ -54,7 +56,7 @@ object Platform extends RapidPlatform {
     executionContext.execute(() => thunk())
 
   private lazy val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(r => {
-    val t = new Thread(r, "rapid-native-scheduler")
+    val t = new Thread(() => { NativeThreads.name("rapid-scheduler"); r.run() }, "rapid-scheduler")
     t.setDaemon(true)
     t
   })

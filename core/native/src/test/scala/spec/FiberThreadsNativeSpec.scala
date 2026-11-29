@@ -36,6 +36,14 @@ class FiberThreadsNativeSpec extends AnyWordSpec with Matchers with TimeLimitedT
       fibers.map(_.sync()) shouldBe (1 to 1000)
       (during - before) should be < 32
     }
+    "run on threads the system knows as rapid's" in {
+      def comm(): String = {
+        val in = new java.io.BufferedReader(new java.io.FileReader("/proc/thread-self/comm"))
+        try in.readLine().trim finally in.close()
+      }
+      Task(comm()).start().sync() should startWith("rapid-")
+      Task.sleep(10.millis).map(_ => comm()).start().sync() should startWith("rapid-")
+    }
     "fail with what failed the task" in {
       val waiting = Task.completable[Int]
       val started = waiting.map(_ + 1).start()
