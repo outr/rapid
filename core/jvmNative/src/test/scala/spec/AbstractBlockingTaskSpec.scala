@@ -13,20 +13,20 @@ abstract class AbstractBlockingTaskSpec extends AnyWordSpec with Matchers with T
 
   "Tasks (blocking)" should {
     "sleep for a duration" in {
-      val start = System.currentTimeMillis()
+      val start = System.nanoTime()
       Task.sleep(500.millis).sync()
-      val elapsed = System.currentTimeMillis() - start
+      val elapsed = (System.nanoTime() - start) / 1_000_000L
       elapsed should be >= 500L
     }
     "utilize completable" in {
-      val start = System.currentTimeMillis()
+      val start = System.nanoTime()
       val c = Task.completable[String]
       Task.sleep(500.millis).map { _ =>
         c.success("Success!")
       }.start()
       val result = c.sync()
       result should be("Success!")
-      val elapsed = System.currentTimeMillis() - start
+      val elapsed = (System.nanoTime() - start) / 1_000_000L
       elapsed should be >= 500L
     }
     "utilize for-comprehension with sleep" in {

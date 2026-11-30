@@ -37,9 +37,9 @@ class BasicsSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
       result should be(55)
     }
     "chain fibers together" in {
-      val start = System.currentTimeMillis()
+      val start = System.nanoTime()
       Task.sleep(250.millis).flatMap(_ => Task.sleep(250.millis)).flatMap(_ => Task.sleep(250.millis)).sync()
-      val elapsed = System.currentTimeMillis() - start
+      val elapsed = (System.nanoTime() - start) / 1_000_000L
       elapsed should be >= 750L
     }
     "throw an error and recover" in {
@@ -81,8 +81,11 @@ class BasicsSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
       verify.sync()
     }
     "verify a singleton task works properly concurrently" in {
+      // The task runs only once the three have started and been checked, by a gate rather than a second's sleep, which
+      // a stall on a loaded machine could outlast before the check.
       val counter = new AtomicInteger(0)
-      val task = Task.sleep(1.second).map { _ =>
+      val gate = Task.completable[Unit]
+      val task = gate.map { _ =>
         counter.incrementAndGet()
       }.singleton
       val verify = for {
@@ -91,6 +94,7 @@ class BasicsSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
         f2 = task.start()
         f3 = task.start()
         _ = counter.get() should be(0)
+        _ = gate.success(())
         one <- f1
         two <- f2
         three <- f3
@@ -111,9 +115,10 @@ class BasicsSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
       task.sync() shouldBe >=(later)
     }
     "verify condition actually delays properly" in {
-      val start = System.currentTimeMillis()
-      Task.condition(Task.function(System.currentTimeMillis() - start > 500), delay = 25.millis).sync()
-      (System.currentTimeMillis() - start) should be > 500L
+      val start = System.nanoTime()
+      def elapsed: Long = (System.nanoTime() - start) / 1_000_000L
+      Task.condition(Task.function(elapsed > 500), delay = 25.millis).sync()
+      elapsed should be > 500L
     }
     "verify Taskable works as expected" in {
       class MyTaskable(value: String) extends Taskable[String] {

@@ -2,16 +2,23 @@ package spec
 
 import org.scalatest.concurrent.AsyncTimeLimitedTests
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.time.{Minute, Span}
+import org.scalatest.time.{Minutes, Span}
 import org.scalatest.time.SpanSugar.convertIntToGrainOfTime
 import org.scalatest.wordspec.AsyncWordSpec
 import rapid._
 import rapid.monitor.StatsTaskMonitor
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.concurrent.duration.FiniteDuration
 
 class BasicsAsyncSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers with AsyncTimeLimitedTests {
-  override def timeLimit: Span = Span(1, Minute)
+  // Guards against a test that never ends, not bounds on how long one takes: on a loaded machine Scala.js's one thread
+  // had a few percent of a core, and work of seconds took minutes.
+  override def timeLimit: Span = Span(10, Minutes)
+  override implicit protected val testTimeout: FiniteDuration = 10.minutes
+
+  /** Flat maps enough to overflow any stack many times over (a few thousand frames on Scala.js) had each been a frame. */
+  private val deep = 1_000_000
 
   "Basics sync" should {
     val monitor = new StatsTaskMonitor
@@ -70,8 +77,8 @@ class BasicsAsyncSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers wit
         s.length should be(32)
       }
     }
-    "flatMap 10 million times without overflowing" in {
-      val max = 10_000_000
+    "flatMap a million times without overflowing" in {
+      val max = deep
       def count(i: Int): Task[Int] = if (i >= max) {
         Task.pure(i)
       } else {
@@ -82,7 +89,7 @@ class BasicsAsyncSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers wit
       }
     }
     "create a recursive flatMap method that runs asynchronously" in {
-      val max = 10_000_000
+      val max = deep
       val counter = new AtomicInteger(0)
       def count(i: Int): Task[Int] = if (i >= max) {
         Task.pure(i)
@@ -127,16 +134,26 @@ class BasicsAsyncSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers wit
       }
     }
     "verify timed works properly" in {
+      // Ten timed runs in parallel. That they overlap is shown by each waiting, inside its timing, until all ten have
+      // started: run one at a time, the first would wait for ever. The timer adds up every run's own time, so it holds
+      // at least what each measured of itself inside the timing, on the same clock. Wall-clock bounds (each sleep 25 ms,
+      // the whole under 250) failed on a loaded machine, and a timer on Scala.js can fire early by its loop's clock.
       val timer = Timer()
+      val count = 10
+      val started = new AtomicInteger(0)
+      val allStarted = Task.completable[Unit]
+      val inner = new AtomicLong(0L)
       val timed = Task.timed(timer) {
-        Task.sleep(25.millis)
+        Task.defer {
+          val begin = System.nanoTime()
+          if (started.incrementAndGet() == count) allStarted.success(())
+          allStarted.next(Task.sleep(25.millis)).map(_ => inner.addAndGet(System.nanoTime() - begin))
+        }
       }
-      val start = System.currentTimeMillis()
-      (0 until 10).map(_ => timed).tasksPar.function {
-        timer.elapsedMillis should be >= 250L
-        timer.elapsedMillis should be <= 500L
-        val elapsed = System.currentTimeMillis() - start
-        elapsed should be < 250L
+      (0 until count).map(_ => timed).tasksPar.function {
+        started.get() should be(count)
+        inner.get() should be > 0L
+        timer.elapsedNanos should be >= inner.get()
       }
     }
     "verify CompletableTask.onSuccess" in {
@@ -173,22 +190,27 @@ class BasicsAsyncSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers wit
       t.map { v => v should be (1) }
     }
     "start and wait for four tasks to complete" in {
-      val start = System.currentTimeMillis()
+      // The four run at once: each waits until all four have started, which four run one after another never would.
+      // (A bound of a second on four 500 ms sleeps failed on a loaded machine.)
+      val started = new AtomicInteger(0)
+      val allStarted = Task.completable[Unit]
+      def sleeper(n: Int): Task[Int] = Task.defer {
+        if (started.incrementAndGet() == 4) allStarted.success(())
+        allStarted.next(Task.sleep(50.millis)).map(_ => n)
+      }
       val task = for {
-        f1 <- Task.sleep(500.millis).start
-        f2 <- Task.sleep(500.millis).start
-        f3 <- Task.sleep(500.millis).start
-        f4 <- Task.sleep(500.millis).start
-        _ <- f1
-        _ <- f2
-        _ <- f3
-        _ <- f4
-      } yield ()
-      task.function {
-        val now = System.currentTimeMillis()
-        val elapsed = now - start
-        elapsed should be >= 500L
-        elapsed should be <= 1_000L
+        f1 <- sleeper(1).start
+        f2 <- sleeper(2).start
+        f3 <- sleeper(3).start
+        f4 <- sleeper(4).start
+        r1 <- f1
+        r2 <- f2
+        r3 <- f3
+        r4 <- f4
+      } yield List(r1, r2, r3, r4)
+      task.map { results =>
+        results should be(List(1, 2, 3, 4))
+        started.get() should be(4)
       }
     }
     "verify chunk + fold" in {

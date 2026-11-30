@@ -23,23 +23,22 @@ abstract class AbstractBlockingStreamSpec extends AnyWordSpec with Matchers with
       add.get() should be(499999500000L)
     }
     "verify stream merging works and lazily builds" in {
+      // The second stream is held by a gate, not a second's sleep, and the first's values are waited for rather than
+      // looked for after 10 ms: both of those were races a loaded machine lost.
+      val gate = Task.completable[Unit]
       val s1 = Stream(1, 2, 3)
-      val s2 = Stream.force(Task.sleep(1.second).map(_ => Stream(4, 5, 6)))
-      var set = Set.empty[Int]
+      val s2 = Stream.force(gate.map(_ => Stream(4, 5, 6)))
+      val set = new java.util.concurrent.atomic.AtomicReference(Set.empty[Int])
       val merged = Stream.merge(Task(Pull.fromList(List(s1, s2)))).foreach { i =>
-        set += i
+        set.updateAndGet(_ + i)
       }
-      set should be(Set.empty)
-      val start = System.currentTimeMillis()
-      merged.drain.start()
-      Task.sleep(10.milliseconds).flatMap { _ =>
-        set should be(Set(1, 2, 3))
-        Task.sleep(1000.milliseconds).map { _ =>
-          set should be(Set(1, 2, 3, 4, 5, 6))
-          val elapsed = System.currentTimeMillis() - start
-          elapsed should be >= 1000L
-        }
-      }.sync()
+      set.get() should be(Set.empty)
+      val fiber = merged.drain.start()
+      Task.condition(Task.function(set.get() == Set(1, 2, 3)), delay = 5.millis).sync()
+      set.get() should be(Set(1, 2, 3))
+      gate.success(())
+      fiber.sync()
+      set.get() should be(Set(1, 2, 3, 4, 5, 6))
     }
     "parForeach stops on first failure and propagates error" in {
       val s = Stream.emits(1 to 10000)

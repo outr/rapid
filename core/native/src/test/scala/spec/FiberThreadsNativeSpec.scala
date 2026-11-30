@@ -15,10 +15,26 @@ class FiberThreadsNativeSpec extends AnyWordSpec with Matchers with TimeLimitedT
 
   private def threads(): Int = Option(new java.io.File("/proc/self/task").list()).map(_.length).getOrElse(0)
 
+  /** Every thread rapid would start anyway, started: the pool's workers, all of them (each task spins until all are
+    * running at once, so the pool has had to start as many workers as it may have; a few short tasks on a loaded
+    * machine were run by a worker or two, and the pool started the rest while the fibers were counted), and the
+    * scheduler's thread, started by the first sleep. What is counted after it is only what the waiting fibers cost. */
+  private def warmUp(): Unit = {
+    val parallelism = Runtime.getRuntime.availableProcessors()
+    val running = new java.util.concurrent.atomic.AtomicInteger(0)
+    (1 to parallelism).map { i =>
+      Task {
+        running.incrementAndGet()
+        while (running.get() < parallelism) Thread.`yield`()
+        i
+      }.start()
+    }.foreach(_.sync())
+    Task.sleep(1.millis).sync()
+  }
+
   "Started fibers" should {
     "hold no thread while they wait on a completable" in {
-      // the pool's own workers up first, so what is counted after is only what the waiting fibers cost
-      (1 to 64).map(i => Task(i).start()).foreach(_.sync())
+      warmUp()
       val before = threads()
       val waits = (1 to 1000).map(_ => Task.completable[Int])
       val fibers = waits.map(c => c.map(_ * 2).start())
@@ -29,6 +45,7 @@ class FiberThreadsNativeSpec extends AnyWordSpec with Matchers with TimeLimitedT
       (during - before) should be < 32
     }
     "hold no thread while they sleep" in {
+      warmUp()
       val before = threads()
       val fibers = (1 to 1000).map(i => Task.sleep(300.millis).map(_ => i).start())
       Task.sleep(100.millis).sync()

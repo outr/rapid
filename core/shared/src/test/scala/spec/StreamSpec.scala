@@ -3,14 +3,16 @@ package spec
 import org.scalatest.concurrent.TimeLimitedTests
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.time.{Minute, Span}
+import org.scalatest.time.{Minutes, Span}
 import rapid._
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable.ListBuffer
 
 class StreamSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
-  override def timeLimit: Span = Span(1, Minute)
+  // A guard against a test that never ends, not a bound on how long one takes: Scala.js runs these on one thread,
+  // which a loaded machine can starve for minutes.
+  override def timeLimit: Span = Span(10, Minutes)
 
   "Stream" should {
     "run an onErrorFinalize finalizer when the stream's own task fails" in {

@@ -24,9 +24,9 @@ class FiberWaitingSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
       fiber.sync() shouldEqual 42
     }
     "chain fibers together" in {
-      val start = System.currentTimeMillis()
+      val start = System.nanoTime()
       Task.sleep(250.millis).flatMap(_ => Task.sleep(250.millis)).flatMap(_ => Task.sleep(250.millis)).sync()
-      val elapsed = System.currentTimeMillis() - start
+      val elapsed = (System.nanoTime() - start) / 1_000_000L
       elapsed should be >= 750L
     }
   }

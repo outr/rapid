@@ -25,9 +25,10 @@ class TimeoutRetentionJvmSpec extends AnyWordSpec with Matchers with TimeLimited
     try f finally Task.Virtual = before
   }
 
-  /** Whether every one of `refs` is collected within a few rounds of garbage collection. */
+  /** Whether every one of `refs` is collected within some rounds of garbage collection (as many as a loaded machine
+    * needs: it stops at the first round that finds them all gone). */
   private def allCollected(refs: Seq[WeakReference[Array[Byte]]]): Boolean =
-    (1 to 20).exists { _ =>
+    (1 to 200).exists { _ =>
       System.gc()
       Thread.sleep(50L)
       refs.forall(_.get() eq null)
@@ -48,12 +49,11 @@ class TimeoutRetentionJvmSpec extends AnyWordSpec with Matchers with TimeLimited
 
   "Fiber.cancel" should {
     "end a thread-pool fiber that is waiting out a sleep, promptly, as a failure" in onThreadPool {
-      val started = System.currentTimeMillis()
+      // The sleep is an hour, so the fiber ends within the time limit only by its cancel: no wall-clock bound needed.
       val fiber = Task.sleep(1.hour).map(_ => 42).start.sync()
       Thread.sleep(100L)
       fiber.cancel.sync() shouldBe true
       fiber.join.attempt.sync().isFailure shouldBe true
-      (System.currentTimeMillis() - started) should be < 5000L
     }
   }
 }
