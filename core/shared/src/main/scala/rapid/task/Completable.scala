@@ -1,51 +1,26 @@
 package rapid.task
 
 import rapid.Task
+import rapid.fiber.Promised
 import rapid.trace.Trace
 
-import java.util.concurrent.locks.ReentrantLock
 import scala.util.{Failure, Success, Try}
 
+/** A task that waits for its result to be given: `success`, `failure` or `complete`, the first of which wins. A fiber
+  * waiting on it holds no thread. Its state is one atomic field (`Promised`), with no lock. */
 case class Completable[+Return](trace: Trace) extends Task[Return] {
-  @volatile private var _result: Option[Try[Any]] = None
-  private var callbacks: List[Try[Any] => Unit] = Nil
-  // A ReentrantLock rather than an intrinsic monitor: completion callbacks are
-  // arbitrary user code run while holding this, and on JDK < 24 a virtual thread
-  // that blocks inside `synchronized` stays pinned to its carrier.
-  private val lock = new ReentrantLock()
+  private[rapid] val promised: Promised[Return] = new Promised[Return]
 
-  def result: Option[Try[Return]] = _result.asInstanceOf[Option[Try[Return]]]
+  def result: Option[Try[Return]] = promised.resultOption
 
-  def onComplete(cb: Try[Return] => Unit): Unit = {
-    lock.lock()
-    try {
-      val cba: Try[Any] => Unit = (r: Try[Any]) => cb(r.asInstanceOf[Try[Return]])
-      _result match {
-        case Some(r) => cba(r)
-        case None => callbacks = cba :: callbacks
-      }
-    } finally {
-      lock.unlock()
-    }
-  }
+  def onComplete(cb: Try[Return] => Unit): Unit = promised.onComplete(cb)
 
-  def success[A >: Return](value: A): Unit = complete(Success(value))
-  def failure(t: Throwable): Unit = complete(Failure(t))
+  def success[A >: Return](value: A): Unit = promised.settle(value, null)
 
-  def complete[A >: Return](result: Try[A]): Unit = {
-    lock.lock()
-    try {
-      if (_result.isEmpty) {
-        _result = Some(result.asInstanceOf[Try[Any]])
-        val cbs = callbacks
-        callbacks = Nil
-        cbs.foreach { cb =>
-          try cb(_result.get)
-          catch { case _: Throwable => () }
-        }
-      }
-    } finally {
-      lock.unlock()
-    }
+  def failure(t: Throwable): Unit = promised.settle(null, t)
+
+  def complete[A >: Return](result: Try[A]): Unit = result match {
+    case Success(value) => promised.settle(value, null)
+    case Failure(t) => promised.settle(null, t)
   }
 }

@@ -1,6 +1,6 @@
 package rapid
 
-import rapid.fiber.SynchronousFiber
+import rapid.fiber.Completion
 
 import java.util.concurrent.{Executors, ScheduledExecutorService, ThreadFactory, TimeUnit}
 import scala.concurrent.ExecutionContext
@@ -19,20 +19,14 @@ object Platform extends RapidPlatform {
       case _: Throwable => false
     }
 
-  override def executionContext: ExecutionContext =
-    rapid.fiber.FixedThreadPoolFiber.executionContext
+  override def executionContext: ExecutionContext = rapid.fiber.FixedThreadPoolFiber.executionContext
   override def supportsCancel: Boolean = false
   override def createFiber[Return](task: Task[Return]): Fiber[Return] =
     if (Task.Virtual && hasVirtual) new rapid.fiber.VirtualThreadFiber(task)
     else new rapid.fiber.FixedThreadPoolFiber(task)
   override def isVirtualThread: Boolean = hasVirtual && Thread.currentThread().isVirtual
   override def delay(millis: Long): Unit = Thread.sleep(millis)
-  override def runAsync(task: Task[_]): Unit =
-    if (Task.Virtual && hasVirtual) {
-      Thread.ofVirtual().start(() => { new SynchronousFiber(task); () })
-    } else {
-      rapid.fiber.FixedThreadPoolFiber.execute(() => { new SynchronousFiber(task); () })
-    }
+  override def runAsync(task: Task[_]): Unit = createFiber(task)
 
   override def yieldNow(): Unit = Thread.`yield`()
 
@@ -61,7 +55,7 @@ object Platform extends RapidPlatform {
     else scheduledExecutor.schedule(new Runnable { def run(): Unit = thunk() }, millis, TimeUnit.MILLISECONDS)
 
   override def awaitFiber[R](fiber: Fiber[R]): R = fiber match {
-    case sf: SynchronousFiber[R @unchecked] => sf.awaitBlocking()
+    case c: Completion[R @unchecked] => c.sync()
     case other => other.sync()
   }
 }

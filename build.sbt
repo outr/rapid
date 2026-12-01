@@ -58,8 +58,21 @@ val scalaJsMacrotaskVersion: String = "1.1.1"
 
 val scalaTestVersion: String = "3.2.20"
 
+// A task's trace, and the macro that writes one at a call site: a module of its own, as a macro is expanded only
+// where it was compiled before.
+lazy val trace = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Full)
+  .in(file("trace"))
+  .settings(
+    name := s"$projectName-trace",
+    libraryDependencies ++= Seq(
+      "com.lihaoyi" %%% "sourcecode" % sourcecodeVersion
+    )
+  )
+
 lazy val core = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   .crossType(CrossType.Full)
+  .dependsOn(trace)
   .settings(
     name := s"$projectName-core",
     libraryDependencies ++= Seq(
@@ -78,6 +91,7 @@ lazy val core = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   )
   .jvmSettings(
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "30", "30"),
+    Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "jvmNative" / "src" / "main" / "scala",
     Test / unmanagedSourceDirectories += baseDirectory.value / ".." / "jvmNative" / "src" / "test" / "scala"
   )
   .jsSettings(
@@ -87,6 +101,7 @@ lazy val core = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   )
   .nativeSettings(
     Compile / nativeConfig ~= { _.withLTO(scala.scalanative.build.LTO.thin) },
+    Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "jvmNative" / "src" / "main" / "scala",
     Test / nativeConfig ~= { _.withLTO(scala.scalanative.build.LTO.none) },
     Test / unmanagedSourceDirectories += baseDirectory.value / ".." / "jvmNative" / "src" / "test" / "scala"
   )
@@ -141,8 +156,42 @@ lazy val docs = project
     mdocOut := file(".")
   )
 
+// What rapid allocates to make, run and start a task, held to budgets (AllocationBudgetSpec): a project of its own,
+// for the counts to be exact - the JVM's with -Xint, V8's with gc() exposed, a young generation no measurement fills and
+// no optimizing compiler, and Scala Native's with no collector, whose heap is every byte allocated.
+lazy val allocation = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Full)
+  .in(file("allocation"))
+  .dependsOn(core)
+  .settings(
+    name := s"$projectName-allocation",
+    publish / skip := true,
+    libraryDependencies ++= Seq(
+      "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+    )
+  )
+  .jvmSettings(
+    Test / fork := true,
+    Test / javaOptions ++= Seq("-Xmx1g", "-XX:+UseParallelGC", "-Xint")
+  )
+  .jsSettings(
+    Test / jsEnv := new _root_.org.scalajs.jsenv.nodejs.NodeJSEnv(_root_.org.scalajs.jsenv.nodejs.NodeJSEnv.Config().withArgs(List(
+      "--expose-gc", "--min-semi-space-size=256", "--max-semi-space-size=256", "--no-turbofan", "--no-maglev",
+      "--single-threaded-gc"
+    )))
+  )
+  .nativeSettings(
+    Test / nativeConfig ~= { c =>
+      c.withGC(scala.scalanative.build.GC.none).withMode(scala.scalanative.build.Mode.releaseFast)
+        .withLTO(scala.scalanative.build.LTO.none)
+    }
+  )
+
 lazy val root = project.in(file("."))
-  .aggregate(core.jvm, core.js, core.native, test.jvm, test.js, test.native, cats.jvm)
+  .aggregate(
+    trace.jvm, trace.js, trace.native, core.jvm, core.js, core.native, test.jvm, test.js, test.native, cats.jvm,
+    allocation.jvm, allocation.js, allocation.native
+  )
   .settings(
     name := projectName,
     publish := {},

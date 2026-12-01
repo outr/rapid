@@ -1,6 +1,6 @@
 package rapid
 
-import rapid.fiber.SynchronousFiber
+import rapid.fiber.Completion
 
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.concurrent.ExecutionContext
@@ -18,8 +18,7 @@ object Platform extends RapidPlatform {
   override def isVirtualThread: Boolean = false
   override def delay(millis: Long): Unit = Thread.sleep(millis)
 
-  override def runAsync(task: Task[?]): Unit =
-    executionContext.execute(() => { createFiber(task); () })
+  override def runAsync(task: Task[?]): Unit = createFiber(task)
 
   override def yieldNow(): Unit = Thread.`yield`()
 
@@ -67,7 +66,7 @@ object Platform extends RapidPlatform {
   }
 
   override def awaitFiber[R](fiber: Fiber[R]): R = fiber match {
-    case sf: SynchronousFiber[R @unchecked] => sf.awaitBlocking()
+    case c: Completion[R @unchecked] => c.sync()
     case other => other.sync()
   }
 }

@@ -1,11 +1,12 @@
 package rapid
 
 import rapid.fiber._
-import rapid.task.{Completable, FlatMap, HandleError, Pure, Sleep, Suspend, UnitTask}
+import rapid.task.{Attempt, Completable, FlatMap, HandleError, Mapped, Pure, Sleep, Start, Suspend, UnitTask}
 import rapid.trace.Trace
 import sourcecode.{Enclosing, File, Line}
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.annotation.targetName
 import scala.collection.BuildFrom
 import scala.concurrent.TimeoutException
 import scala.concurrent.duration.{DurationLong, FiniteDuration}
@@ -42,7 +43,7 @@ trait Task[+Return] {
    * @tparam T the type of the result produced by the task
    * @return a new task that defers the execution of the given task
    */
-  def defer[T](task: => Task[T])(implicit file: File, line: Line, enclosing: Enclosing): Task[T] = flatMap(_ => task)
+  def defer[T](task: => Task[T])(implicit site: Trace): Task[T] = flatMap(_ => task)
 
   /**
    * Transforms the result of this task to the result of the supplied function ignoring the previous result.
@@ -51,7 +52,7 @@ trait Task[+Return] {
    * @tparam T the type of the result produced by the task
    * @return a new task
    */
-  def function[T](f: => T)(implicit file: File, line: Line, enclosing: Enclosing): Task[T] = map(_ => f)
+  def function[T](f: => T)(implicit site: Trace): Task[T] = map(_ => f)
 
   /**
    * Transforms the result of the task using the given function.
@@ -60,17 +61,7 @@ trait Task[+Return] {
    * @tparam T the type of the transformed result
    * @return a new task with the transformed result
    */
-  def map[T](f: Return => T)(implicit file: File, line: Line, enclosing: Enclosing): Task[T] = {
-    val tr = if (Trace.Enabled) Trace(file, line, enclosing, "map") else Trace.empty
-    if (Trace.Enabled) {
-      // Preserve per-step traces by building as FlatMap → Suspend
-      FlatMap(this, (r: Return) => Suspend(() => f(r), tr), tr)
-    } else this match {
-      case Pure(r) => Suspend(() => f(r), tr)
-      case Suspend(pf, _) => Suspend(() => f(pf()), tr)
-      case _ => flatMap(r => Suspend(() => f(r), tr))
-    }
-  }
+  def map[T](f: Return => T)(implicit site: Trace): Task[T] = Mapped(this, f, site)
 
   /**
    * Similar to map, but does not change the value.
@@ -78,7 +69,7 @@ trait Task[+Return] {
    * @param f the function to apply to underlying value
    * @return Task[Return]
    */
-  def foreach(f: Return => Unit)(implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = map { r =>
+  def foreach(f: Return => Unit)(implicit site: Trace): Task[Return] = map { r =>
     f(r)
     r
   }
@@ -90,12 +81,9 @@ trait Task[+Return] {
    * @tparam T the type of the result of the new task
    * @return a new task with the transformed result
    */
-  def flatMap[T](f: Return => Task[T])(implicit file: File, line: Line, enclosing: Enclosing): Task[T] = {
-    val tr = if (Trace.Enabled) Trace(file, line, enclosing, "flatMap") else Trace.empty
-    FlatMap(this, f, tr)
-  }
+  def flatMap[T](f: Return => Task[T])(implicit site: Trace): Task[T] = FlatMap(this, f, site)
 
-  def forge[R >: Return, T](forge: Forge[R, T])(implicit file: File, line: Line, enclosing: Enclosing): Task[T] =
+  def forge[R >: Return, T](forge: Forge[R, T])(implicit site: Trace): Task[T] =
     flatMap(forge(_))
 
   /**
@@ -104,7 +92,7 @@ trait Task[+Return] {
    * @param task the next task to process
    * @tparam T the type of the result of the new task
    */
-  def next[T](task: => Task[T])(implicit file: File, line: Line, enclosing: Enclosing): Task[T] =
+  def next[T](task: => Task[T])(implicit site: Trace): Task[T] =
     flatMap(_ => task)
 
   /**
@@ -113,7 +101,7 @@ trait Task[+Return] {
    * @param f the function to handle the result
    * @return existing signature
    */
-  def flatTap(f: Return => Task[_])(implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = flatMap { r =>
+  def flatTap(f: Return => Task[_])(implicit site: Trace): Task[Return] = flatMap { r =>
     f(r).map(_ => r)
   }
 
@@ -161,7 +149,7 @@ trait Task[+Return] {
   /**
    * Works like flatTap, but ignores the previous value.
    */
-  def effect[T](task: => Task[T])(implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = flatTap(_ => task)
+  def effect[T](task: => Task[T])(implicit site: Trace): Task[Return] = flatTap(_ => task)
 
   /**
    * Creates a new Completable task.
@@ -177,7 +165,7 @@ trait Task[+Return] {
    * met and None if the condition is false.
    */
   def when(condition: => Boolean)
-          (implicit file: File, line: Line, enclosing: Enclosing): Task[Option[Return]] = Task.defer {
+          (implicit site: Trace): Task[Option[Return]] = Task.defer {
     if (condition) {
       this.map(Some.apply)
     } else {
@@ -190,7 +178,7 @@ trait Task[+Return] {
    * but if false, it will return upon execution returning "default".
    */
   def when[R >: Return](condition: => Boolean, default: => R)
-                       (implicit file: File, line: Line, enclosing: Enclosing): Task[R] = when(condition)
+                       (implicit site: Trace): Task[R] = when(condition)
     .map {
       case Some(r) => r
       case None => default
@@ -208,7 +196,7 @@ trait Task[+Return] {
    *
    * @return a new task that returns `Unit` after the existing task completes
    */
-  def unit(implicit file: File, line: Line, enclosing: Enclosing): Task[Unit] = map(_ => ())
+  def unit(implicit site: Trace): Task[Unit] = map(_ => ())
 
   /**
    * Effect to get the current time in milliseconds
@@ -248,10 +236,7 @@ trait Task[+Return] {
    * @param duration the duration to sleep
    * @return a new task that sleeps for the given duration after the existing task completes
    */
-  def sleep(duration: FiniteDuration)(implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = {
-    val tr = if (Trace.Enabled) Trace(file, line, enclosing, "sleep") else Trace.empty
-    effect(Sleep(duration, tr))
-  }
+  def sleep(duration: FiniteDuration)(implicit site: Trace): Task[Return] = effect(Sleep(duration, site))
 
   /**
    * Convenience functionality wrapping sleep to delay until the timeStamp (in millis).
@@ -317,14 +302,7 @@ trait Task[+Return] {
    *
    * @return either the result of the task or an exception
    */
-  def attempt(implicit file: File, line: Line, enclosing: Enclosing): Task[Try[Return]] = {
-    val tr = if (Trace.Enabled) Trace(file, line, enclosing, "attempt") else Trace.empty
-    HandleError[Try[Return]](
-      this.map(v => Success(v): Try[Return]),
-      t => Pure(Failure(t)),
-      tr
-    )
-  }
+  def attempt(implicit site: Trace): Task[Try[Return]] = Attempt(this, site)
 
   /**
    * Creates a new task that raises an error when invoked.
@@ -341,17 +319,15 @@ trait Task[+Return] {
    * @param f handler
    * @return Task[R]
    */
-  def handleError[R >: Return](f: Throwable => Task[R])(implicit file: File, line: Line, enclosing: Enclosing): Task[R] = {
-    val tr = if (Trace.Enabled) Trace(file, line, enclosing, "handleError") else Trace.empty
-    HandleError(this, f, tr)
-  }
+  def handleError[R >: Return](f: Throwable => Task[R])(implicit site: Trace): Task[R] =
+    HandleError(this, f, site)
 
   /**
    * Guarantees execution even if there's an exception at a higher level
    *
    * @param task the task to guarantee invocation of
    */
-  def guarantee(task: => Task[Unit])(implicit file: File, line: Line, enclosing: Enclosing): Task[Return] =
+  def guarantee(task: => Task[Unit])(implicit site: Trace): Task[Return] =
     attempt.flatMap { primary =>
       task.attempt.map {
         case Success(_) => primary.get
@@ -369,7 +345,7 @@ trait Task[+Return] {
    *
    * @return the result of the task
    */
-  def sync(): Return = exec(ExecutionMode.Synchronous).sync()
+  def sync(): Return = TaskFiber.sync(this)
 
   /**
    * Synonym for sync(). Allows for clean usage with near transparent invocations.
@@ -381,9 +357,7 @@ trait Task[+Return] {
   /**
    * Starts the task and returns a `Fiber` representing the running task.
    */
-  final def start: Task[Fiber[Return]] = Suspend(() => {
-    exec(ExecutionMode.Asynchronous)
-  }, Trace.empty)
+  final def start: Task[Fiber[Return]] = new Start(this)
 
   /**
    * Specialized fire-and-forget start that avoids Fiber/latch. Optimized for simple Suspend tasks.
@@ -416,7 +390,7 @@ trait Task[+Return] {
    */
   def sequence[T, C[_]](tasks: C[Task[T]])
                        (implicit bf: BuildFrom[C[Task[T]], T, C[T]],
-                        asIterable: C[Task[T]] => Iterable[Task[T]], file: File, line: Line, enclosing: Enclosing): Task[C[T]] = flatMap { _ =>
+                        asIterable: C[Task[T]] => Iterable[Task[T]], site: Trace): Task[C[T]] = flatMap { _ =>
     val taskList = asIterable(tasks).toList
     taskList.foldLeft(Task.pure(bf.newBuilder(tasks))) { (accTask, t) =>
       accTask.flatMap(builder => t.map(v => builder.addOne(v)))
@@ -431,7 +405,7 @@ trait Task[+Return] {
   def parSequence[T: ClassTag, C[_]](tasks: C[Task[T]])
                                    (implicit bf: BuildFrom[C[Task[T]], T, C[T]],
                                     asIterable: C[Task[T]] => Iterable[Task[T]],
-                                    file: File, line: Line, enclosing: Enclosing): Task[C[T]] = flatMap { _ =>
+                                    site: Trace): Task[C[T]] = flatMap { _ =>
     val completable = Task.completable[C[T]]
     val taskSeq = asIterable(tasks).toIndexedSeq
     val total = taskSeq.size
@@ -471,7 +445,7 @@ trait Task[+Return] {
   def parSequenceBounded[T: ClassTag, C[_]](tasks: C[Task[T]], parallelism: Int)
                                           (implicit bf: BuildFrom[C[Task[T]], T, C[T]],
                                            asIterable: C[Task[T]] => Iterable[Task[T]],
-                                           file: File, line: Line, enclosing: Enclosing): Task[C[T]] = flatMap { _ =>
+                                           site: Trace): Task[C[T]] = flatMap { _ =>
     val par = math.max(1, parallelism)
     val completable = Task.completable[C[T]]
     val taskSeq = asIterable(tasks).toIndexedSeq
@@ -515,6 +489,54 @@ trait Task[+Return] {
     }
     completable
   }
+
+  // Code compiled against rapid 2.9 and before passes sourcecode's File, Line and Enclosing where a Trace is passed
+  // now. Each method below is one of those under its old JVM signature (`@targetName`), so that code still links, and
+  // hidden from source, where `Trace.here` writes the trace. Its trace is made from the three, as before.
+  @targetName("defer") private[rapid] def deferSourcecode[T](task: => Task[T])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = defer(task)(Trace(file, line, enclosing))
+  @targetName("function") private[rapid] def functionSourcecode[T](f: => T)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = function(f)(Trace(file, line, enclosing))
+  @targetName("map") private[rapid] def mapSourcecode[T](f: Return => T)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = map(f)(Trace(file, line, enclosing))
+  @targetName("foreach") private[rapid] def foreachSourcecode(f: Return => Unit)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = foreach(f)(Trace(file, line, enclosing))
+  @targetName("flatMap") private[rapid] def flatMapSourcecode[T](f: Return => Task[T])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = flatMap(f)(Trace(file, line, enclosing))
+  @targetName("forge") private[rapid] def forgeSourcecode[R >: Return, T](forge: Forge[R, T])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = this.forge(forge)(Trace(file, line, enclosing))
+  @targetName("next") private[rapid] def nextSourcecode[T](task: => Task[T])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = next(task)(Trace(file, line, enclosing))
+  @targetName("flatTap") private[rapid] def flatTapSourcecode(f: Return => Task[?])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = flatTap(f)(Trace(file, line, enclosing))
+  @targetName("effect") private[rapid] def effectSourcecode[T](task: => Task[T])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = effect(task)(Trace(file, line, enclosing))
+  @targetName("when") private[rapid] def whenSourcecode(condition: => Boolean)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Option[Return]] =
+    when(condition)(Trace(file, line, enclosing))
+  @targetName("when") private[rapid] def whenSourcecode[R >: Return](condition: => Boolean, default: => R)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[R] = when(condition, default)(Trace(file, line, enclosing))
+  @targetName("unit") private[rapid] def unitSourcecode
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Unit] = unit(Trace(file, line, enclosing))
+  @targetName("sleep") private[rapid] def sleepSourcecode(duration: FiniteDuration)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = sleep(duration)(Trace(file, line, enclosing))
+  @targetName("attempt") private[rapid] def attemptSourcecode
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Try[Return]] = attempt(Trace(file, line, enclosing))
+  @targetName("handleError") private[rapid] def handleErrorSourcecode[R >: Return](f: Throwable => Task[R])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[R] = handleError(f)(Trace(file, line, enclosing))
+  @targetName("guarantee") private[rapid] def guaranteeSourcecode(task: => Task[Unit])
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[Return] = guarantee(task)(Trace(file, line, enclosing))
+  @targetName("sequence") private[rapid] def sequenceSourcecode[T, C[_]](tasks: C[Task[T]])
+    (implicit bf: BuildFrom[C[Task[T]], T, C[T]], asIterable: C[Task[T]] => Iterable[Task[T]],
+     file: File, line: Line, enclosing: Enclosing): Task[C[T]] = sequence(tasks)(bf, asIterable, Trace(file, line, enclosing))
+  @targetName("parSequence") private[rapid] def parSequenceSourcecode[T: ClassTag, C[_]](tasks: C[Task[T]])
+    (implicit bf: BuildFrom[C[Task[T]], T, C[T]], asIterable: C[Task[T]] => Iterable[Task[T]],
+     file: File, line: Line, enclosing: Enclosing): Task[C[T]] =
+    parSequence(tasks)(using implicitly[ClassTag[T]], bf, asIterable, Trace(file, line, enclosing))
+  @targetName("parSequenceBounded") private[rapid] def parSequenceBoundedSourcecode[T: ClassTag, C[_]](tasks: C[Task[T]], parallelism: Int)
+    (implicit bf: BuildFrom[C[Task[T]], T, C[T]], asIterable: C[Task[T]] => Iterable[Task[T]],
+     file: File, line: Line, enclosing: Enclosing): Task[C[T]] =
+    parSequenceBounded(tasks, parallelism)(using implicitly[ClassTag[T]], bf, asIterable, Trace(file, line, enclosing))
 }
 
 object Task extends UnitTask {
@@ -527,14 +549,14 @@ object Task extends UnitTask {
 
   override def pure[T](value: T): Task[T] = Pure(value)
 
-  def apply[T](f: => T)(implicit file: File, line: Line, enclosing: Enclosing): Task[T] =
-    Suspend(() => f, Trace(file, line, enclosing, "apply"))
+  def apply[T](f: => T)(implicit site: Trace): Task[T] =
+    Suspend(() => f, site)
 
   /** No-trace constructor to avoid sourcecode implicits in hot paths */
   def suspend[T](f: () => T): Task[T] = Suspend(f, Trace.empty)
 
-  def completable[T](implicit file: File, line: Line, enclosing: Enclosing): Completable[T] =
-    Completable[T](Trace(file, line, enclosing, "completable"))
+  def completable[T](implicit site: Trace): Completable[T] =
+    Completable[T](site)
 
   /**
    * Run two tasks concurrently and return the result of whichever SETTLES
@@ -562,28 +584,16 @@ object Task extends UnitTask {
       }
     }
 
-  /** Fast-path evaluator for tasks that are typically Pure or Suspend. Falls back to SynchronousFiber for complex tasks. */
-  private[rapid] def quickEval[T](task: Task[T]): T = {
-    var current: Task[Any] = task
-    while (true) {
-      current match {
-        case Pure(v) => return v.asInstanceOf[T]
-        case s: Suspend[_] => return s.f().asInstanceOf[T]
-        case _: UnitTask => return ().asInstanceOf[T]
-        case FlatMap(input, f, _) =>
-          input match {
-            case Pure(v) => current = f.asInstanceOf[Any => Task[Any]](v)
-            case s: Suspend[_] => current = f.asInstanceOf[Any => Task[Any]](s.f())
-            case _: UnitTask => current = f.asInstanceOf[Any => Task[Any]](())
-            case FlatMap(inner, g, _) =>
-              // Reassociate: FlatMap(FlatMap(inner, g), f) → FlatMap(inner, x => FlatMap(g(x), f))
-              val ff = f.asInstanceOf[Any => Task[Any]]
-              current = FlatMap(inner, (x: Any) => FlatMap(g.asInstanceOf[Any => Task[Any]](x), ff, Trace.empty), Trace.empty)
-            case _ => return Platform.awaitFiber(new SynchronousFiber(current.asInstanceOf[Task[T]]))
-          }
-        case _ => return Platform.awaitFiber(new SynchronousFiber(current.asInstanceOf[Task[T]]))
-      }
-    }
-    throw new AssertionError("unreachable")
+  /** Runs a task here, as `sync` does, a stream's steps among them: kept small, so a loop calling it has it inlined. */
+  private[rapid] def quickEval[T](task: Task[T]): T = task match {
+    case s: Suspend[T @unchecked] => s.f()
+    case p: Pure[T @unchecked] => p.r
+    case _ => TaskFiber.sync(task)
   }
+
+  // Task.apply and Task.completable under their 2.9 JVM signatures (see the methods at the end of Task).
+  @targetName("apply") private[rapid] def applySourcecode[T](f: => T)
+    (implicit file: File, line: Line, enclosing: Enclosing): Task[T] = apply(f)(Trace(file, line, enclosing))
+  @targetName("completable") private[rapid] def completableSourcecode[T]
+    (implicit file: File, line: Line, enclosing: Enclosing): Completable[T] = completable[T](Trace(file, line, enclosing))
 }

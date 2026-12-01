@@ -1,6 +1,6 @@
 package rapid
 
-import rapid.fiber.SynchronousFiber
+import rapid.fiber.{Completion, SynchronousFiber, TaskFiber}
 
 import scala.concurrent.ExecutionContext
 import scala.scalajs.js
@@ -16,8 +16,7 @@ object Platform extends RapidPlatform {
   override def isVirtualThread: Boolean = false
   override def delay(millis: Long): Unit = ()
 
-  override def runAsync(task: Task[_]): Unit =
-    schedule(() => { createFiber(task); () })
+  override def runAsync(task: Task[_]): Unit = TaskFiber.dispatched(task)
 
   override def yieldNow(): Unit = ()
 
@@ -57,8 +56,8 @@ object Platform extends RapidPlatform {
     js.timers.setTimeout(millis.toDouble)(thunk())
 
   override def awaitFiber[R](fiber: Fiber[R]): R = fiber match {
-    case sf: SynchronousFiber[R @unchecked] =>
-      sf.resultOpt match {
+    case sf: Completion[R @unchecked] =>
+      sf.resultOption match {
         case Some(scala.util.Success(r)) => r
         case Some(scala.util.Failure(t)) => throw t
         case None => throw new UnsupportedOperationException(

@@ -224,6 +224,14 @@ t.attempt.sync() match {
 - Hot loops use minimal allocations and mutable accumulators internally.
 - Parallel pipelines are bounded by `maxThreads` and buffer sizes.
 - `parForeach` avoids result allocation entirely for pure side-effect workloads.
+- Making a `map` or `flatMap` allocates its own task and nothing else, and running one allocates nothing: the
+  interpreter keeps what is left to do as a stack of the tasks themselves.
+- A started fiber is one object and its stack. Its result is a single atomic field, with no lock, and a fiber that waits
+  (on a completable, another fiber, a sleep) holds no thread.
+- Traces cost nothing to make. A task's trace is a constant the compiler writes where the task is made, and a failure
+  reads the tasks it was in from the fiber's stack to put them on its stack trace. `Trace.Enabled = false` stops fibers
+  recording them.
+- The `allocation` specs hold what each of these allocates on the JVM, Scala.js and Scala Native to a budget.
 
 ---
 
