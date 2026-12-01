@@ -36,17 +36,17 @@ Take a look at the benchmarks to see how well it performs compared to the altern
 
 ### Core
 ```scala
-libraryDependencies += "com.outr" %% "rapid-core" % "2.9.13"
+libraryDependencies += "com.outr" %% "rapid-core" % "2.10.0"
 ```
 
 ### Test (Test features for running Task effects in ScalaTest)
 ```scala
-libraryDependencies += "com.outr" %% "rapid-test" % "2.9.13"
+libraryDependencies += "com.outr" %% "rapid-test" % "2.10.0"
 ```
 
 ### Cats (Interoperability with Cats-Effect)
 ```scala
-libraryDependencies += "com.outr" %% "rapid-cats" % "2.9.13"
+libraryDependencies += "com.outr" %% "rapid-cats" % "2.10.0"
 ```
 
 ---
@@ -65,35 +65,20 @@ val hello: Task[Unit] = Task {
   println("Hello, Rapid!")
 }
 // hello: Task[Unit] = Suspend(
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000037910800@7b70af80,
-//   trace = SourcecodeTrace(
-//     file = File("README.md"),
-//     line = Line(15),
-//     enclosing = Enclosing("repl.MdocSession.MdocApp#hello"),
-//     kind = "apply"
-//   )
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000009ffbc000@332225de,
+//   trace = repl.MdocSession.MdocApp#hello README.md 15
 // )
 
 val delayed: Task[String] =
   Task.sleep(500.millis).map(_ => "Done!")
-// delayed: Task[String] = FlatMap(
+// delayed: Task[String] = Mapped(
 //   input = FlatMap(
 //     input = Unit,
-//     f = rapid.Task$$Lambda/0x0000000037913400@5c0caea0,
-//     trace = SourcecodeTrace(
-//       file = File("README.md"),
-//       line = Line(20),
-//       enclosing = Enclosing("repl.MdocSession.MdocApp#delayed"),
-//       kind = "flatMap"
-//     )
+//     f = rapid.Task$$Lambda/0x000000009ffbc800@3614fc4c,
+//     trace = repl.MdocSession.MdocApp#delayed README.md 20
 //   ),
-//   f = rapid.Task$$Lambda/0x000000003791c800@b7591e9,
-//   trace = SourcecodeTrace(
-//     file = File("README.md"),
-//     line = Line(20),
-//     enclosing = Enclosing("repl.MdocSession.MdocApp#delayed"),
-//     kind = "map"
-//   )
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000009ffc4000@3c4b35ba,
+//   trace = repl.MdocSession.MdocApp#delayed README.md 20
 // )
 
 hello.sync()
@@ -115,7 +100,7 @@ val fiber = Task {
   Thread.sleep(1000)
   "Completed!"
 }.start()
-// fiber: Fiber[String] = rapid.fiber.VirtualThreadFiber@297b8dd8
+// fiber: Fiber[String] = rapid.fiber.Completion$Done$@6e7fd183
 
 println("Running in background...")
 // Running in background...
@@ -135,7 +120,7 @@ You can transform it sequentially or in parallel.
 import rapid.{Stream, Task}
 
 val s = Stream.emits(1 to 5)
-// s: Stream[Int] = rapid.Stream@6ec1067d
+// s: Stream[Int] = rapid.Stream@5dd61498
 
 val doubled = s.map(_ * 2).toList.sync()
 // doubled: List[Int] = List(2, 4, 6, 8, 10)
@@ -227,7 +212,7 @@ streamResult // 5050
 import rapid.{Stream, ParallelStream, Task}
 
 val base = Stream.emits(1 to 10)
-// base: Stream[Int] = rapid.Stream@3dfa4203
+// base: Stream[Int] = rapid.Stream@4d375dc5
 val ps   = ParallelStream(
   stream = base,
   forge  = (i: Int) => Task.pure(if (i % 2 == 0) Some(i * 10) else None),
@@ -235,8 +220,8 @@ val ps   = ParallelStream(
   maxBuffer  = 100000
 )
 // ps: ParallelStream[Int, Int] = ParallelStream(
-//   stream = rapid.Stream@3dfa4203,
-//   forge = repl.MdocSession$MdocApp$$anon$25@4c704717,
+//   stream = rapid.Stream@4d375dc5,
+//   forge = repl.MdocSession$MdocApp$$anon$25@30217c29,
 //   maxThreads = 8,
 //   maxBuffer = 100000
 // )
@@ -263,13 +248,8 @@ val t = Task {
   else throw new RuntimeException("boom")
 }
 // t: Task[String] = Suspend(
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000003794cc00@53de86e4,
-//   trace = SourcecodeTrace(
-//     file = File("README.md"),
-//     line = Line(180),
-//     enclosing = Enclosing("repl.MdocSession.MdocApp#t"),
-//     kind = "apply"
-//   )
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000009fff0000@683d8911,
+//   trace = repl.MdocSession.MdocApp#t README.md 180
 // )
 
 t.attempt.sync() match {
@@ -293,6 +273,14 @@ t.attempt.sync() match {
 - Hot loops use minimal allocations and mutable accumulators internally.
 - Parallel pipelines are bounded by `maxThreads` and buffer sizes.
 - `parForeach` avoids result allocation entirely for pure side-effect workloads.
+- Making a `map` or `flatMap` allocates its own task and nothing else, and running one allocates nothing: the
+  interpreter keeps what is left to do as a stack of the tasks themselves.
+- A started fiber is one object and its stack. Its result is a single atomic field, with no lock, and a fiber that waits
+  (on a completable, another fiber, a sleep) holds no thread.
+- Traces cost nothing to make. A task's trace is a constant the compiler writes where the task is made, and a failure
+  reads the tasks it was in from the fiber's stack to put them on its stack trace. `Trace.Enabled = false` stops fibers
+  recording them.
+- The `allocation` specs hold what each of these allocates on the JVM, Scala.js and Scala Native to a budget.
 
 ---
 
