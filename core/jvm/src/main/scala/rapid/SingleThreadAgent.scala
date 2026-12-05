@@ -37,10 +37,10 @@ final class SingleThreadAgent[Resource] private (name: String,
 
     val p = Task.completable[Return]
     try {
-      exec.execute(() => {
+      exec.execute(FiberContext.capture().wrap(() => {
         try p.success(f(resource))
         catch { case t: Throwable => p.failure(t) }
-      })
+      }))
     } catch {
       case t: RejectedExecutionException => p.failure(t)
     }

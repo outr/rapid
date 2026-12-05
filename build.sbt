@@ -9,7 +9,7 @@ val developerURL: String = "https://matthicks.com"
 
 name := projectName
 ThisBuild / organization := org
-ThisBuild / version := "2.10.0"
+ThisBuild / version := "2.10.1-SNAPSHOT"
 ThisBuild / scalaVersion := "3.8.4"
 ThisBuild / scalacOptions ++= Seq("-unchecked", "-deprecation", "-feature")
 

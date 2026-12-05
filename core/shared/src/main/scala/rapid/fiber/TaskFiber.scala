@@ -2,7 +2,7 @@ package rapid.fiber
 
 import rapid.task.{Attempt, Completable, FlatMap, HandleError, Mapped, Pure, Sleep, Start, Suspend, Taskable, UnitTask}
 import rapid.trace.Trace
-import rapid.{Fiber, Platform, Task}
+import rapid.{Fiber, FiberContext, Platform, Task}
 
 import scala.util.{Failure, Success}
 
@@ -33,6 +33,9 @@ private[rapid] class TaskFiber[Return](task: Task[Return], blocking: Boolean)
   private var lastKind: String = null
   // What this fiber waited on, to read its result once woken; null after a sleep.
   private var resumeFrom: Completion[?] = null
+  // Its FiberLocal values, taken from the thread that made it (its parent's), put on the thread that runs it each time
+  // it goes on, and kept here while it waits; null while it has none.
+  private var context: FiberContext = FiberContext.current
 
   override def join: Task[Return] = this
 
@@ -50,7 +53,30 @@ private[rapid] class TaskFiber[Return](task: Task[Return], blocking: Boolean)
     dispatch()
   }
 
+  /** Whether it runs, start to end, on a new thread of its own (a virtual thread's fiber), which carries no context
+    * until the fiber puts its own there and needs none put back. */
+  protected def ownsThread: Boolean = false
+
   override def run(): Unit = {
+    val c = context
+    if (ownsThread) {
+      if (c ne null) FiberContext.install(c)
+      resume()
+    } else {
+      val previous = FiberContext.current
+      if (previous ne c) FiberContext.install(c)
+      try resume()
+      finally if (FiberContext.current ne previous) FiberContext.install(previous)
+    }
+  }
+
+  /** Keeps the thread's context, which the fiber's task may have changed, as it stops to wait: before what it waits for
+    * can wake it, on another thread. */
+  private def suspending(): Unit = context = FiberContext.current
+
+  /** Goes on, in the context the thread has: called as it is by `sync`, the fiber is the caller's own work, and what it
+    * does to the context is the caller's. */
+  private def resume(): Unit = {
     val t = pending
     if (t ne null) {
       pending = null
@@ -197,13 +223,21 @@ private[rapid] class TaskFiber[Return](task: Task[Return], blocking: Boolean)
               cur = null
               val p = c.promised
               if (!p.isDone) {
-                if (blocking) Blocking.await(p) else if (p.listen(this)) return
+                if (blocking) Blocking.await(p)
+                else {
+                  suspending()
+                  if (p.listen(this)) return
+                }
               }
               v = p.outcome
             case c: Completion[?] =>
               cur = null
               if (!c.isDone) {
-                if (blocking) Blocking.await(c) else if (c.listen(this)) return
+                if (blocking) Blocking.await(c)
+                else {
+                  suspending()
+                  if (c.listen(this)) return
+                }
               }
               v = c.outcome
             case s: Sleep =>
@@ -213,6 +247,7 @@ private[rapid] class TaskFiber[Return](task: Task[Return], blocking: Boolean)
               val millis = s.duration.toMillis
               if (blocking) Blocking.sleep(millis)
               else {
+                suspending()
                 sleepAsync(millis)
                 return
               }
@@ -311,12 +346,12 @@ private[rapid] object TaskFiber {
         case other =>
           val fiber = new TaskFiber[Any](other, Blocking.canBlock)
           if (Trace.Enabled) fiber.frame(fm)
-          fiber.run()
+          fiber.resume()
           fiber.sync()
       }
     case _ =>
       val fiber = new TaskFiber[Return](task, Blocking.canBlock)
-      fiber.run()
+      fiber.resume()
       fiber.sync()
   }).asInstanceOf[Return]
 

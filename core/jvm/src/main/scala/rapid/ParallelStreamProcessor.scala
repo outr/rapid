@@ -37,8 +37,13 @@ case class ParallelStreamProcessor[T, R](stream: ParallelStream[T, R],
 
   private val NullSentinel: AnyRef = new Object()
 
+  // The FiberLocal values of the fiber that compiled the stream, carried by the producer, workers and aggregator.
+  private val context: FiberContext = FiberContext.capture()
+
+  private def execute(runnable: Runnable): Unit = localExecutor.execute(context.wrap(runnable))
+
   // feed producer (runs on localExecutor)
-  localExecutor.execute(new Runnable {
+  execute(new Runnable {
     override def run(): Unit = {
       try {
         val pull = pullTask.sync()
@@ -155,7 +160,7 @@ case class ParallelStreamProcessor[T, R](stream: ParallelStream[T, R],
     loop()
   }
 
-  (0 until stream.maxThreads).foreach { _ => localExecutor.execute(new Runnable {
+  (0 until stream.maxThreads).foreach { _ => execute(new Runnable {
     override def run(): Unit = processLoop()
   })
   }
@@ -163,7 +168,7 @@ case class ParallelStreamProcessor[T, R](stream: ParallelStream[T, R],
   def total: Option[Int] = if (_total == -1) None else Some(_total)
 
   // final ordering/aggregation (runs on localExecutor)
-  localExecutor.execute(new Runnable {
+  execute(new Runnable {
     override def run(): Unit = {
       val buffer = new java.util.HashMap[Int, AnyRef]()
       var expected = 0
