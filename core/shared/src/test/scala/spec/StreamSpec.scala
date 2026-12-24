@@ -653,5 +653,101 @@ class StreamSpec extends AnyWordSpec with Matchers with TimeLimitedTests {
       s.sync() should be(55)
       finalized should be(true)
     }
+    "take does not pull past the last value it needs" in {
+      val pulled = new AtomicInteger(0)
+      val stream = Stream(Task(Pull(Task[Step[Int]](Step.Emit(pulled.incrementAndGet())))))
+      stream.take(3).toList.sync() should be(List(1, 2, 3))
+      pulled.get() should be(3)
+      stream.take(0).toList.sync() should be(Nil)
+      pulled.get() should be(3)
+    }
+    "a stream gives the same values each time it runs" in {
+      val numbers = Stream.emits(List(1, 2, 2, 3, 4))
+      val streams = List[(String, Stream[Any])](
+        "take" -> numbers.take(3),
+        "takeWhile" -> numbers.takeWhile(_ < 3),
+        "takeWhileWithFirst" -> numbers.takeWhileWithFirst((first, next) => next - first < 2),
+        "drop" -> numbers.drop(2),
+        "dropWhile" -> numbers.dropWhile(_ < 3),
+        "slice" -> numbers.slice(1, 4),
+        "zipWithIndex" -> numbers.zipWithIndex,
+        "scanLeft" -> numbers.scanLeft(0)(_ + _),
+        "distinct" -> numbers.distinct,
+        "distinctOn" -> numbers.distinctOn(_ % 2),
+        "intersperse" -> numbers.intersperse(0),
+        "sliding" -> numbers.sliding(2),
+        "chunk" -> numbers.chunk(2),
+        "groupSequential" -> numbers.groupSequential((i: Int) => i / 2),
+        "group" -> numbers.group(_ == 2)
+      )
+      val runs = streams.map { case (name, stream) => (name, stream.toList.sync(), stream.toList.sync()) }
+      runs.filter { case (_, first, second) => first != second }.map(_._1) should be(Nil)
+    }
+    "take ends a stream made with flatMap at every depth" in {
+      val opened = new AtomicInteger(0)
+      val stream = Stream.emits(1 to 100).flatMap { i =>
+        opened.incrementAndGet()
+        Stream.emits(List(i, i))
+      }
+      stream.take(3).toList.sync() should be(List(1, 1, 2))
+      opened.get() should be(2)
+    }
+    "takeWhile ends a stream made with flatMap at the first value refused" in {
+      Stream.emits(List(1, 2, 3)).flatMap(i => Stream.emits(List(i, 10, i)))
+        .takeWhile(_ < 5).toList.sync() should be(List(1))
+      Stream.emits(List(1, 2, 3)).flatMap(i => Stream.emits(List(i, 10, i)))
+        .takeWhileWithFirst((first, next) => next - first < 5).toList.sync() should be(List(1))
+    }
+    "take gives n values to the workers of parForeach" in {
+      val seen = new AtomicInteger(0)
+      Stream.emits(1 to 10000).take(1000).parForeach(8)(_ => Task(seen.incrementAndGet()).unit).sync()
+      seen.get() should be(1000)
+    }
+    "flatMap closes each inner stream once, before the next one opens" in {
+      val events = ListBuffer.empty[String]
+      def inner(i: Int): Stream[Int] = Stream(Task {
+        events += s"open $i"
+        Pull.fromList(List(i, i)).onClose(Task { events += s"close $i"; () })
+      })
+      Stream.emits(List(1, 2)).flatMap(inner).toList.sync() should be(List(1, 1, 2, 2))
+      events.toList should be(List("open 1", "close 1", "open 2", "close 2"))
+    }
+    "flatMap closes the inner stream when what reads it stops early or fails" in {
+      val opened = new AtomicInteger(0)
+      val closed = new AtomicInteger(0)
+      def inner(i: Int): Stream[Int] = Stream(Task {
+        opened.incrementAndGet()
+        Pull.fromList(List(i, i)).onClose(Task { closed.incrementAndGet(); () })
+      })
+      val nested = Stream.emits(1 to 3).flatMap(i => Stream.emits(1 to 3).flatMap(_ => inner(i)))
+      nested.take(1).toList.sync() should be(List(1))
+      closed.get() should be(opened.get())
+      nested.first.sync() should be(1)
+      closed.get() should be(opened.get())
+      nested.evalMap(_ => Task.error[Int](new RuntimeException("boom"))).drain.attempt.sync().isFailure should be(true)
+      closed.get() should be(opened.get())
+      opened.get() should be(3)
+    }
+    "flatMap keeps an inner stream open while a worker of parForeach reads it" in {
+      val opened = new AtomicInteger(0)
+      val closed = new AtomicInteger(0)
+      val readAfterClose = new AtomicInteger(0)
+      def inner(i: Int): Stream[Int] = Stream(Task {
+        opened.incrementAndGet()
+        val isClosed = new AtomicBoolean(false)
+        Pull.fromList(List.fill(20)(i))
+          .transform[Int](_.map { step =>
+            if (isClosed.get()) readAfterClose.incrementAndGet()
+            step
+          })
+          .onClose(Task { isClosed.set(true); closed.incrementAndGet(); () })
+      })
+      val seen = new AtomicInteger(0)
+      Stream.emits(1 to 500).flatMap(inner).parForeach(8)(_ => Task(seen.incrementAndGet()).unit).sync()
+      seen.get() should be(10000)
+      opened.get() should be(500)
+      closed.get() should be(500)
+      readAfterClose.get() should be(0)
+    }
   }
 }

@@ -1,5 +1,6 @@
 package rapid
 
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -24,6 +25,9 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
       }
       outer.transform(mapStep)
     })
+
+  /** Makes the stream anew for each run, so that what it remembers between values starts over. */
+  private def eachRun[T](stream: => Stream[T]): Stream[T] = new Stream[T](Task.defer(stream.task))
 
   /**
    * Filters the values in the stream using the given predicate.
@@ -50,20 +54,45 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
    *
    * @param p the predicate to test the values
    */
-  def takeWhile(p: Return => Boolean): Stream[Return] = transform(a => if (p(a)) Step.Emit(a) else Step.Stop)
+  def takeWhile(p: Return => Boolean): Stream[Return] = limited(() => (() => false, p))
 
   /**
    * Takes n values from the stream and disregards the rest.
    *
    * @param n the number of values to take from the stream
    */
-  def take(n: Int): Stream[Return] = {
-    val counter = new AtomicInteger(0)
-    transform { a =>
-      if (counter.getAndIncrement() < n) Step.Emit(a)
-      else Step.Stop
-    }
+  def take(n: Int): Stream[Return] = limited { () =>
+    val taken = new AtomicInteger(0)
+    (() => taken.get() >= n, _ => taken.getAndIncrement() < n)
   }
+
+  /**
+   * Ends the stream once it has enough. `start` makes, for each run, whether there is enough already, asked before each
+   * pull, and whether to keep a value. Nothing is pulled after the end, at any depth: a `Step.Stop` alone ends only the
+   * innermost stream, and its outer stream would be pulled on.
+   */
+  private def limited(start: () => (() => Boolean, Return => Boolean)): Stream[Return] =
+    new Stream[Return](task.map { outer =>
+      val (hasEnough, keep) = start()
+      @volatile var done = false
+      lazy val mapStep: Task[Step[Return]] => Task[Step[Return]] = { stepTask =>
+        Task.defer {
+          if (done || hasEnough()) Stream.PureStop
+          else stepTask.map {
+            case Step.Emit(a) =>
+              if (keep(a)) Step.Emit(a)
+              else {
+                done = true
+                Step.Stop
+              }
+            case Step.Skip => Step.Skip
+            case Step.Stop => Step.Stop
+            case Step.Concat(inner) => Step.Concat(inner.transform(mapStep))
+          }
+        }
+      }
+      outer.transform(mapStep)
+    })
 
   /**
    * Takes elements from the stream while a predicate comparing the first element and the current element holds.
@@ -86,27 +115,14 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
    *   // Yields: 10, 11, 12
    * }}}
    */
-  def takeWhileWithFirst(predicate: (Return, Return) => Boolean): Stream[Return] = {
-    var firstOpt: Option[Return] = None
-    var done = false
-    transform { next =>
-      if (done) {
-        Step.Stop
-      } else {
-        firstOpt match {
-          case None =>
-            firstOpt = Some(next)
-            Step.Emit(next)
-          case Some(first) =>
-            if (predicate(first, next)) {
-              Step.Emit(next)
-            } else {
-              done = true
-              Step.Stop
-            }
-        }
-      }
-    }
+  def takeWhileWithFirst(predicate: (Return, Return) => Boolean): Stream[Return] = limited { () =>
+    var first = Option.empty[Return]
+    (() => false, next => first match {
+      case None =>
+        first = Some(next)
+        true
+      case Some(value) => predicate(value, next)
+    })
   }
 
   /**
@@ -132,7 +148,7 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
   /**
    * Transforms the values in the stream to include the index of the value within the stream
    */
-  def zipWithIndex: Stream[(Return, Int)] = {
+  def zipWithIndex: Stream[(Return, Int)] = eachRun {
     var i = 0
     transform { r =>
       val idx = i
@@ -163,15 +179,36 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
    */
   def flatMap[T](f: Return => Stream[T]): Stream[T] =
     new Stream[T](task.map { outer =>
+      // What reads a stream closes only the pull it started with, so that pull closes the inner ones still open. There
+      // can be several: the workers of parForeach pull one stream at the same time.
+      val open = new ConcurrentHashMap[AnyRef, Task[Unit]]
+      def close(key: AnyRef): Task[Unit] = Task.defer {
+        val task = open.remove(key)
+        if (task == null) Task.unit else task.handleError(_ => Task.unit)
+      }
+      val closeAll: Task[Unit] = Task.defer {
+        open.keySet().toArray.toList.foldLeft(Task.unit)((task, key) => task.flatMap(_ => close(key)))
+      }
+      def closing(inner: Pull[T]): Pull[T] =
+        if (inner.close eq Pull.NothingToClose) inner
+        else {
+          val key = new AnyRef
+          open.put(key, inner.close)
+          inner.transform(_.flatMap {
+            case Step.Stop => close(key).map(_ => Step.Stop: Step[T])
+            case other => Task.pure(other)
+          })
+        }
       lazy val mapStep: Task[Step[Return]] => Task[Step[T]] = { stepTask =>
         stepTask.flatMap {
-          case Step.Emit(a) => f(a).task.map(innerPull => Step.Concat(innerPull): Step[T])
+          case Step.Emit(a) => f(a).task.map(innerPull => Step.Concat(closing(innerPull)): Step[T])
           case Step.Skip => Stream.PureSkip
           case Step.Stop => Stream.PureStop
           case Step.Concat(inner) => Task.pure(Step.Concat(inner.transform(mapStep)))
         }
       }
-      outer.transform(mapStep)
+      val pull = outer.transform(mapStep)
+      pull.copy(close = closeAll.flatMap(_ => outer.close))
     })
 
   /**
@@ -274,44 +311,46 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
    */
   def chunk(chunkSize: Int = 1024): Stream[Vector[Return]] = {
     require(chunkSize > 0)
-    val buf = Vector.newBuilder[Return]
-    var count = 0
-    var flushed = false
-    new Stream(task.map { pullR =>
-      lazy val mapStep: Task[Step[Return]] => Task[Step[Vector[Return]]] = { st =>
-        st.map {
-          case Step.Emit(r) =>
-            buf += r
-            count += 1
-            if (count >= chunkSize) {
+    eachRun {
+      val buf = Vector.newBuilder[Return]
+      var count = 0
+      var flushed = false
+      new Stream(task.map { pullR =>
+        lazy val mapStep: Task[Step[Return]] => Task[Step[Vector[Return]]] = { st =>
+          st.map {
+            case Step.Emit(r) =>
+              buf += r
+              count += 1
+              if (count >= chunkSize) {
+                val out = buf.result()
+                buf.clear()
+                count = 0
+                Step.Emit(out)
+              } else {
+                Step.Skip
+              }
+            case Step.Skip => Step.Skip
+            case Step.Stop => Step.Stop
+            case Step.Concat(inner) => Step.Concat(inner.transform(mapStep))
+          }
+        }
+        val base = pullR.transform(mapStep)
+        base.transform { st =>
+          st.map {
+            case Step.Stop if count > 0 && !flushed =>
+              flushed = true
               val out = buf.result()
               buf.clear()
               count = 0
               Step.Emit(out)
-            } else {
-              Step.Skip
-            }
-          case Step.Skip => Step.Skip
-          case Step.Stop => Step.Stop
-          case Step.Concat(inner) => Step.Concat(inner.transform(mapStep))
+            case s @ Step.Stop => s
+            case e @ Step.Emit(_) => e
+            case s @ Step.Skip => s
+            case c @ Step.Concat(_) => c
+          }
         }
-      }
-      val base = pullR.transform(mapStep)
-      base.transform { st =>
-        st.map {
-          case Step.Stop if count > 0 && !flushed =>
-            flushed = true
-            val out = buf.result()
-            buf.clear()
-            count = 0
-            Step.Emit(out)
-          case s @ Step.Stop => s
-          case e @ Step.Emit(_) => e
-          case s @ Step.Skip => s
-          case c @ Step.Concat(_) => c
-        }
-      }
-    })
+      })
+    }
   }
 
   /**
@@ -406,14 +445,14 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
       Pull(nextGroup(), pullR.close)
     })
 
-  def drop(n: Int): Stream[Return] = {
+  def drop(n: Int): Stream[Return] = eachRun {
     val counter = new AtomicInteger(0)
     transform { r =>
       if (counter.getAndIncrement() < n) Step.Skip else Step.Emit(r)
     }
   }
 
-  def dropWhile(p: Return => Boolean): Stream[Return] = {
+  def dropWhile(p: Return => Boolean): Stream[Return] = eachRun {
     val dropping = new AtomicBoolean(true)
     transform { r =>
       if (dropping.get()) {
@@ -429,15 +468,7 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
     }
   }
 
-  def slice(from: Int, until: Int): Stream[Return] = {
-    val index = new AtomicInteger(0)
-    transform { r =>
-      val i = index.getAndIncrement()
-      if (i >= from && i < until) Step.Emit(r)
-      else if (i >= until) Step.Stop
-      else Step.Skip
-    }
-  }
+  def slice(from: Int, until: Int): Stream[Return] = take(until).drop(from)
 
   def sliding(size: Int, step: Int = 1): Stream[Vector[Return]] = {
     require(size > 0 && step > 0)
@@ -542,7 +573,7 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
 
   def contains[T >: Return](elem: T): Task[Boolean] = exists(_ == elem)
 
-  def scanLeft[T](initial: T)(f: (T, Return) => T): Stream[T] = {
+  def scanLeft[T](initial: T)(f: (T, Return) => T): Stream[T] = eachRun {
     val acc = new AtomicReference[T](initial)
     transform { r =>
       val updated = f(acc.get(), r)
@@ -551,17 +582,17 @@ class Stream[+Return](private[rapid] val task: Task[Pull[Return]]) {
     }
   }
 
-  def distinct: Stream[Return] = {
+  def distinct: Stream[Return] = eachRun {
     val seen = mutable.Set.empty[Return]
     filter(seen.add)
   }
 
-  def distinctOn[V](f: Return => V): Stream[Return] = {
+  def distinctOn[V](f: Return => V): Stream[Return] = eachRun {
     val seen = mutable.Set.empty[V]
     filter(r => seen.add(f(r)))
   }
 
-  def intersperse[T >: Return](separator: T): Stream[T] = {
+  def intersperse[T >: Return](separator: T): Stream[T] = eachRun {
     val first = new AtomicBoolean(true)
     transform { r =>
       if (first.getAndSet(false)) Step.Emit(r)

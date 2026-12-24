@@ -3,14 +3,17 @@ package rapid
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 /** A simple, thread‑safe source of values of type T. */
-case class Pull[+Return](pull: Task[Step[Return]], close: Task[Unit] = Task.unit) {
+case class Pull[+Return](pull: Task[Step[Return]], close: Task[Unit] = Pull.NothingToClose) {
   def transform[T](f: Task[Step[Return]] => Task[Step[T]]): Pull[T] = copy[T](f(pull))
 
   def onClose(task: Task[Unit]): Pull[Return] = copy(close = close.effect(task))
 }
 
 object Pull {
-  def fromFunction[T](pullF: () => Step[T], close: Task[Unit] = Task.unit): Pull[T] =
+  /** One instance, so that a pull with nothing to close can be told from the others. */
+  private[rapid] val NothingToClose: Task[Unit] = Task.pure(())
+
+  def fromFunction[T](pullF: () => Step[T], close: Task[Unit] = NothingToClose): Pull[T] =
     Pull(Task {
       pullF()
     }, close)
